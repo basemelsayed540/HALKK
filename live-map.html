@@ -194,6 +194,7 @@
         let map;
         let markers = {}; // id -> L.marker
         let repsData = [];
+        let loadProblem = "";
         const noLocationIds = new Set();
 
         // Geofencing example logic (to be expanded)
@@ -228,6 +229,7 @@
                     .order('timestamp', { ascending: false });
 
                 if (error) throw error;
+                loadProblem = (data && data.length) ? "" : "empty";
                 
                 // Group by rep_id to only take the latest location (since it's ordered descending by timestamp)
                 const latestReps = {};
@@ -253,6 +255,8 @@
                 updateStats();
             } catch (err) {
                 console.error("Error fetching map locations:", err);
+                loadProblem = "err:" + ((err && (err.code || err.status)) || "") + " " + ((err && err.message) || String(err));
+                renderRepsList();
             }
         }
 
@@ -386,6 +390,23 @@
             `;
         }
 
+        function mapDiagHtml() {
+            const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+            if (loadProblem.indexOf('err:') === 0) {
+                const t = loadProblem.slice(4);
+                const missing = /PGRST205|42P01|does not exist|schema cache/i.test(t);
+                const denied = /42501|permission|policy|401|403/i.test(t);
+                return '<b class="text-rose-600">تعذر قراءة جدول المواقع</b><br><span class="text-xs">' +
+                    (missing ? 'الجدول rep_locations غير موجود في قاعدة البيانات. لازم يتم إنشاؤه.' :
+                     denied ? 'مفيش صلاحية قراءة على جدول rep_locations (RLS).' : 'مشكلة اتصال أو قاعدة بيانات.') +
+                    '</span><br><span class="text-[10px] opacity-60" dir="ltr">' + esc(t).slice(0, 160) + '</span>';
+            }
+            if (loadProblem === 'empty') {
+                return '<b>الجدول موجود لكن فاضي</b><br><span class="text-xs">مفيش أي مندوب سجّل موقعه لسه. المندوب لازم يبدأ الوردية من التطبيق (أو صفحة المندوب) ويسمح بالموقع.</span>';
+            }
+            return 'جاري التحميل...';
+        }
+
         function renderRepsList() {
             const container = document.getElementById('repsListContainer');
             const search = document.getElementById('repSearchInput').value.toLowerCase();
@@ -393,7 +414,7 @@
             const filtered = repsData.filter(r => (r.rep_name || r.rep_id).toLowerCase().includes(search));
             
             if (filtered.length === 0) {
-                container.innerHTML = `<div class="text-center text-slate-500 py-8 text-sm"><i class="fas fa-search block text-2xl mb-2 opacity-50"></i> لم يتم العثور على نتائج</div>`;
+                container.innerHTML = `<div class="text-center text-slate-500 py-8 text-sm"><i class="fas fa-search block text-2xl mb-2 opacity-50"></i> ${repsData.length === 0 ? mapDiagHtml() : 'لم يتم العثور على نتائج'}</div>`;
                 return;
             }
 
