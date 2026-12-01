@@ -149,6 +149,14 @@
             <!-- Map View -->
             <div class="lg:col-span-3 h-[calc(100vh-140px)] relative">
                 <div id="map" class="border border-slate-200 dark:border-slate-800"></div>
+                <div id="routePanel" class="hidden absolute top-4 left-4 z-[1000] w-72 max-w-[85%] bg-white dark:bg-slate-800 rounded-2xl shadow-xl border border-slate-200 dark:border-slate-700 p-3 text-right" dir="rtl">
+                    <div class="flex items-center justify-between mb-2">
+                        <b id="routeTitle" class="text-sm text-slate-800 dark:text-white"></b>
+                        <button type="button" onclick="clearRoute()" class="text-slate-400 hover:text-rose-500" title="إغلاق"><i class="fas fa-times"></i></button>
+                    </div>
+                    <input type="date" id="routeDate" onchange="drawRoute(false)" class="w-full bg-slate-50 dark:bg-slate-900 dark:text-white border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1.5 text-sm font-bold mb-2">
+                    <div id="routeSummary" class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed"></div>
+                </div>
                 
                 <!-- Quick Map Controls -->
                 <div class="absolute bottom-6 right-6 z-[1000] flex flex-col gap-2">
@@ -186,6 +194,7 @@
         let map;
         let markers = {}; // id -> L.marker
         let repsData = [];
+        const noLocationIds = new Set();
 
         // Geofencing example logic (to be expanded)
         const GEOFENCES = []; 
@@ -204,6 +213,7 @@
             
             // Poll every 30 seconds
             setInterval(loadRepsData, 30000);
+            setInterval(function () { if (routeRep && document.getElementById('routeDate').value === routeTodayStr()) drawRoute(true); }, 60000);
 
             // Listen to search
             document.getElementById('repSearchInput').addEventListener('input', renderRepsList);
@@ -227,6 +237,15 @@
                     }
                 });
                 
+                try {
+                    // مندوب آخر موقع له أقدم من آخر 1000 تسجيل (مثلاً أوفلاين من فترة) مش هيظهر فوق، فنجيبه لوحده
+                    const ur = await supabaseClient.from(CONFIG.TABLES.USERS).select('id,username,role').eq('role', 'rep');
+                    const missing = (ur.data || []).filter(u => !latestReps[u.id] && !noLocationIds.has(String(u.id))).slice(0, 40);
+                    for (const u of missing) {
+                        const one = await supabaseClient.from('rep_locations').select('*').eq('rep_id', u.id).order('timestamp', { ascending: false }).limit(1);
+                        if (one.data && one.data.length) latestReps[u.id] = one.data[0]; else noLocationIds.add(String(u.id));
+                    }
+                } catch (fillErr) { console.warn('fill missing reps:', fillErr); }
                 repsData = Object.values(latestReps);
                 
                 updateMapMarkers();
@@ -357,6 +376,7 @@
                     <div class="bg-slate-50 p-2 rounded-lg border border-slate-100 mb-2">
                         <p class="text-xs text-slate-600 mb-1"><strong>آخر تحديث:</strong><br/>${dateStr}</p>
                         <p class="text-[10px] text-slate-500 font-mono">Lat: ${rep.lat.toFixed(5)}<br/>Lng: ${rep.lng.toFixed(5)}</p>
+                        <button type="button" class="mt-2 w-full bg-indigo-600 text-white rounded-lg py-1.5 text-xs font-bold" onclick="showRoute('${rep.rep_id}')"><i class="fas fa-route ml-1"></i> عرض خط السير</button>
                     </div>
                     ${rep.battery_level ? `
                     <div class="flex items-center gap-1 text-xs font-bold ${rep.battery_level > 20 ? 'text-emerald-600' : 'text-rose-600'}">
@@ -396,6 +416,7 @@
                                 <span class="text-[10px] text-slate-500 dark:text-slate-400">${info.text}</span>
                             </div>
                         </div>
+                        <button class="text-indigo-500 hover:text-indigo-700 transition-colors text-xs font-bold ml-2" title="خط السير" onclick="event.stopPropagation();showRoute('${rep.rep_id}')"><i class="fas fa-route"></i></button>
                         <button class="text-slate-400 hover:text-indigo-600 transition-colors">
                             <i class="fas fa-crosshairs"></i>
                         </button>
@@ -418,6 +439,119 @@
             document.getElementById('idleCount').textContent = idle;
             document.getElementById('offlineCount').textContent = offline;
         }
+
+        // ===== خط السير (تاريخ مواقع المندوب في يوم معين) =====
+        const ROUTE_GAP_MIN = 30; // فجوة أكبر من كده بين نقطتين = توقف أو انقطاع
+        let routeLayer = null;
+        let routeRep = null; // صف المندوب المختار
+
+        function routeTodayStr() {
+            const d = new Date();
+            return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+        }
+        function routeHM(iso) {
+            return new Date(iso).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
+        }
+        function routeDur(min) {
+            min = Math.round(min);
+            return min >= 60 ? Math.floor(min / 60) + ' س ' + (min % 60) + ' د' : min + ' دقيقة';
+        }
+
+        window.showRoute = function (repId) {
+            const rep = repsData.find(r => String(r.rep_id) === String(repId));
+            if (!rep) return;
+            routeRep = rep;
+            const input = document.getElementById('routeDate');
+            if (!input.value) input.value = routeTodayStr();
+            document.getElementById('routeTitle').textContent = 'خط سير: ' + (rep.rep_name || rep.rep_id);
+            document.getElementById('routePanel').classList.remove('hidden');
+            map.closePopup();
+            drawRoute(false);
+        };
+
+        window.clearRoute = function () {
+            if (routeLayer) { map.removeLayer(routeLayer); routeLayer = null; }
+            routeRep = null;
+            document.getElementById('routePanel').classList.add('hidden');
+        };
+
+        window.drawRoute = async function (keepView) {
+            if (!routeRep) return;
+            const sum = document.getElementById('routeSummary');
+            const dateStr = document.getElementById('routeDate').value || routeTodayStr();
+            const start = new Date(dateStr + 'T00:00:00');
+            const end = new Date(dateStr + 'T23:59:59.999');
+            const repKey = routeRep.rep_id;
+            if (!keepView) sum.textContent = 'جاري تحميل المسار...';
+            let rows = [];
+            try {
+                for (let from = 0; from < 10000; from += 1000) {
+                    const res = await supabaseClient.from('rep_locations')
+                        .select('lat,lng,status,timestamp')
+                        .eq('rep_id', repKey)
+                        .gte('timestamp', start.toISOString())
+                        .lte('timestamp', end.toISOString())
+                        .order('timestamp', { ascending: true })
+                        .range(from, from + 999);
+                    if (res.error) throw res.error;
+                    rows = rows.concat(res.data || []);
+                    if (!res.data || res.data.length < 1000) break;
+                }
+            } catch (e) {
+                sum.textContent = 'تعذر تحميل المسار، جرّب تاني.';
+                return;
+            }
+            if (!routeRep || routeRep.rep_id !== repKey) return; // المستخدم غيّر المندوب أثناء التحميل
+            if (routeLayer) { map.removeLayer(routeLayer); routeLayer = null; }
+            rows = rows.filter(r => isFinite(r.lat) && isFinite(r.lng));
+            if (!rows.length) { sum.textContent = 'مفيش تسجيلات موقع للمندوب في اليوم ده.'; return; }
+
+            const group = L.featureGroup();
+            let seg = [], km = 0, gaps = [], maxGap = 0;
+            const flushSeg = () => { if (seg.length > 1) L.polyline(seg, { color: '#4f46e5', weight: 4, opacity: 0.85 }).addTo(group); seg = []; };
+            const step = Math.max(1, Math.ceil(rows.length / 250));
+
+            rows.forEach((r, i) => {
+                const pt = [r.lat, r.lng];
+                if (i > 0) {
+                    const prev = rows[i - 1];
+                    const gapMin = (new Date(r.timestamp) - new Date(prev.timestamp)) / 60000;
+                    km += getDistanceFromLatLonInKm(prev.lat, prev.lng, r.lat, r.lng);
+                    if (gapMin >= ROUTE_GAP_MIN) {
+                        flushSeg();
+                        L.polyline([[prev.lat, prev.lng], pt], { color: '#94a3b8', weight: 3, dashArray: '6,8' }).addTo(group);
+                        L.circleMarker([prev.lat, prev.lng], { radius: 8, color: '#f59e0b', fillColor: '#f59e0b', fillOpacity: 0.9 }).addTo(group)
+                            .bindTooltip('آخر موقع قبل الانقطاع ' + routeHM(prev.timestamp) + ' (بعدها ' + routeDur(gapMin) + ' بدون قراءات)');
+                        gaps.push(gapMin); maxGap = Math.max(maxGap, gapMin);
+                    }
+                }
+                seg.push(pt);
+                if (i % step === 0 && i !== 0 && i !== rows.length - 1) {
+                    L.circleMarker(pt, { radius: 3, color: '#4f46e5', fillColor: '#fff', fillOpacity: 1, weight: 2 }).addTo(group).bindTooltip(routeHM(r.timestamp));
+                }
+            });
+            flushSeg();
+
+            const first = rows[0], last = rows[rows.length - 1];
+            L.circleMarker([first.lat, first.lng], { radius: 9, color: '#16a34a', fillColor: '#16a34a', fillOpacity: 1 }).addTo(group).bindTooltip('البداية ' + routeHM(first.timestamp));
+            L.circleMarker([last.lat, last.lng], { radius: 9, color: '#dc2626', fillColor: '#dc2626', fillOpacity: 1 }).addTo(group).bindTooltip('آخر نقطة ' + routeHM(last.timestamp));
+            group.addTo(map);
+            routeLayer = group;
+            if (!keepView) map.fitBounds(group.getBounds().pad(0.15));
+
+            const lines = [
+                'عدد النقاط: ' + rows.length,
+                'المسافة التقريبية: ' + km.toFixed(1) + ' كم',
+                'من ' + routeHM(first.timestamp) + ' إلى ' + routeHM(last.timestamp),
+                gaps.length ? ('فترات بدون قراءات: ' + gaps.length + ' (أطولها ' + routeDur(maxGap) + ')') : 'مفيش فترات انقطاع طويلة'
+            ];
+            sum.innerHTML = '';
+            lines.forEach(t => { const d = document.createElement('div'); d.textContent = t; sum.appendChild(d); });
+            const note = document.createElement('div');
+            note.className = 'mt-1 opacity-70';
+            note.textContent = 'الدائرة البرتقالي = آخر موقع معروف قبل ما الإشارة تقطع.';
+            if (gaps.length) sum.appendChild(note);
+        };
 
         window.focusOnRep = function(repId) {
             const marker = markers[repId];
