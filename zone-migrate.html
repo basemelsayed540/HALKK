@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>نقل بيانات zone</title>
+<link rel="icon" type="image/svg+xml" href="assets/img/logo-mark.svg">
+<script>
+/* للمدير فقط */
+(function () {
+  try {
+    var u = JSON.parse(localStorage.getItem('user') || 'null');
+    if (!u || ['admin', 'developer'].indexOf(u.role) < 0) location.replace('login.html');
+  } catch (e) { location.replace('login.html'); }
+})();
+</script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="assets/js/shipment-config.js?v=F8F696B76F"></script>
+<script src="assets/js/zone-legacy-config.js"></script>
+<style>
+  :root { --bg1:#1b4b9b; --bg2:#071d44; --card:rgba(255,255,255,.08); --bd:rgba(255,255,255,.18); --tx:#fff; --mut:#c7d6f2; --ok:#22c55e; --bad:#ff8a80; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; background:linear-gradient(135deg,var(--bg1),var(--bg2)); color:var(--tx); font-family:Tahoma,"Segoe UI",Arial,sans-serif; display:flex; justify-content:center; padding:24px 16px; }
+  .card { width:100%; max-width:640px; background:var(--card); border:1px solid var(--bd); border-radius:20px; padding:26px 22px; align-self:flex-start; }
+  h1 { margin:0 0 6px; font-size:22px; }
+  p { color:var(--mut); line-height:1.9; margin:8px 0; font-size:14px; }
+  label { display:block; margin:14px 0 6px; font-size:14px; }
+  input { width:100%; padding:13px 14px; border-radius:12px; border:2px solid transparent; font-size:15px; direction:ltr; text-align:left; outline:none; background:#fff; color:#0b2a5b; }
+  input:focus { border-color:var(--ok); }
+  button { margin-top:18px; width:100%; padding:14px; border:0; border-radius:12px; background:var(--ok); color:#fff; font-size:17px; font-weight:700; cursor:pointer; }
+  button:disabled { opacity:.55; cursor:default; }
+  .bar { height:10px; background:rgba(255,255,255,.15); border-radius:6px; overflow:hidden; margin-top:18px; }
+  .bar > i { display:block; height:100%; width:0; background:var(--ok); transition:width .2s; }
+  #log { margin-top:14px; font-size:13px; line-height:1.9; white-space:pre-wrap; background:rgba(0,0,0,.25); border-radius:12px; padding:12px; min-height:60px; max-height:320px; overflow:auto; }
+  .ok { color:#86efac; } .bad { color:var(--bad); }
+  .note { font-size:12.5px; color:#9fb4dc; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>نقل بيانات zone إلى HALKK</h1>
+  <p>الصفحة دي بتنقل شحنات وإعدادات zone من قاعدتها القديمة (zoone) لقاعدة HALKK. <b>بتقرأ من zone بس ومش بتعدّل ولا بتحذف أي حاجة هناك</b>، ولو اتشغّلت أكتر من مرة مش بتكرر ولا بتمسح اللي اتنقل.</p>
+  <p class="note">قبل ما تبدأ: لازم تكون شغّلت ملف <b>supabase/zone_tables.sql</b> في قاعدة HALKK. وادخل بإيميل وكلمة سر حساب zone القديم بتاعك (اللي كنت بتدخل بيه zone).</p>
+  <label for="zE">إيميل zone</label>
+  <input id="zE" type="email" autocomplete="username" spellcheck="false">
+  <label for="zP">كلمة سر zone</label>
+  <input id="zP" type="password" autocomplete="current-password">
+  <button id="go">ابدأ النقل</button>
+  <div class="bar"><i id="bar"></i></div>
+  <div id="log"></div>
+</div>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var logEl = $('log'), bar = $('bar'), btn = $('go');
+  function log(t, cls) { var d = document.createElement('div'); if (cls) d.className = cls; d.textContent = t; logEl.appendChild(d); logEl.scrollTop = logEl.scrollHeight; }
+  function pct(p) { bar.style.width = Math.max(0, Math.min(100, p)) + '%'; }
+  var trim = function (u) { return String(u || '').replace(/\/+$/, ''); };
+  var sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms); }); };
+
+  async function http(url, opts) {
+    var r;
+    try { r = await fetch(url, opts); } catch (e) { throw new Error('مفيش اتصال بالإنترنت'); }
+    return r;
+  }
+  async function must(url, opts, what) {
+    var r = await http(url, opts);
+    if (!r.ok) {
+      var t = ''; try { t = (await r.text()).slice(0, 200); } catch (e) { }
+      var err = new Error(what + ' فشل (' + r.status + ') ' + t); err.status = r.status; err.body = t; throw err;
+    }
+    return r;
+  }
+  async function retry(fn, tries) {
+    var last;
+    for (var i = 0; i < tries; i++) { try { return await fn(); } catch (e) { last = e; if (e.status && e.status >= 400 && e.status < 500) throw e; await sleep(600 * (i + 1)); } }
+    throw last;
+  }
+  var count = async function (base, key, token, table) {
+    var r = await must(base + '/rest/v1/' + table + '?select=*', { headers: { apikey: key, Authorization: 'Bearer ' + token, Prefer: 'count=exact', Range: '0-0', 'Range-Unit': 'items' } }, 'عدّ ' + table);
+    var m = /\/(\d+)$/.exec(r.headers.get('content-range') || '');
+    return m ? +m[1] : 0;
+  };
+
+  async function run() {
+    var Z = { url: trim(window.ZONE_CONFIG && ZONE_CONFIG.SUPABASE_URL), key: String(window.ZONE_CONFIG && ZONE_CONFIG.SUPABASE_KEY || '') };
+    var H = { url: trim(typeof CONFIG !== 'undefined' && CONFIG.SUPABASE_URL), key: String(typeof CONFIG !== 'undefined' && CONFIG.SUPABASE_KEY || '') };
+    if (!Z.url || !Z.key || !H.url || !H.key) throw new Error('إعدادات الاتصال ناقصة. حدّث الصفحة (Ctrl+F5) وجرّب تاني.');
+    var email = $('zE').value.trim(), pass = $('zP').value;
+    if (!email || !pass) throw new Error('اكتب إيميل وكلمة سر zone');
+
+    log('١) تسجيل الدخول لقاعدة zone القديمة...'); pct(2);
+    var lr = await http(Z.url + '/auth/v1/token?grant_type=password', { method: 'POST', headers: { apikey: Z.key, 'Content-Type': 'application/json' }, body: JSON.stringify({ email: email, password: pass }) });
+    if (!lr.ok) throw new Error(lr.status === 400 || lr.status === 401 ? 'إيميل أو كلمة سر zone غلط' : 'تسجيل دخول zone فشل (' + lr.status + ')');
+    var tok = (await lr.json()).access_token;
+    if (!tok) throw new Error('تسجيل دخول zone ما رجّعش جلسة');
+    log('تم الدخول.', 'ok');
+
+    log('٢) فحص جداول zone في قاعدة HALKK...');
+    var hAnon = H.key;
+    try { await must(H.url + '/rest/v1/zone_shipments?select=id&limit=1', { headers: { apikey: H.key, Authorization: 'Bearer ' + hAnon } }, 'فحص zone_shipments'); await must(H.url + '/rest/v1/zone_settings?select=key&limit=1', { headers: { apikey: H.key, Authorization: 'Bearer ' + hAnon } }, 'فحص zone_settings'); }
+    catch (e) { throw new Error('جداول zone مش موجودة في قاعدة HALKK. شغّل ملف supabase/zone_tables.sql في SQL Editor الأول. (' + e.message + ')'); }
+    log('الجداول موجودة.', 'ok'); pct(6);
+
+    var total = await count(Z.url, Z.key, tok, 'shipments');
+    log('٣) عدد الشحنات في zone: ' + total);
+    var before = await count(H.url, H.key, hAnon, 'zone_shipments');
+    if (before) log('في HALKK دلوقتي ' + before + ' شحنة (اللي موجود مش هيتكرر ومش هيتمسح).');
+
+    var done = 0, off = 0, PAGE = 1000, CHUNK = 250;
+    for (;;) {
+      var page = await retry(async function () {
+        var r = await must(Z.url + '/rest/v1/shipments?select=*&order=id.asc&offset=' + off + '&limit=' + PAGE, { headers: { apikey: Z.key, Authorization: 'Bearer ' + tok } }, 'قراءة الشحنات');
+        return r.json();
+      }, 3);
+      if (!page.length) break;
+      for (var i = 0; i < page.length; i += CHUNK) {
+        var rows = page.slice(i, i + CHUNK).map(function (x) {
+          return { id: x.id, day: x.day, tab: x.tab, pos: x.pos, data: x.data, version: x.version, updated_at: x.updated_at, updated_by: x.updated_by == null ? null : String(x.updated_by) };
+        });
+        await retry(function () {
+          return must(H.url + '/rest/v1/zone_shipments?on_conflict=id', { method: 'POST', headers: { apikey: H.key, Authorization: 'Bearer ' + hAnon, 'Content-Type': 'application/json', Prefer: 'resolution=ignore-duplicates,return=minimal' }, body: JSON.stringify(rows) }, 'رفع الشحنات');
+        }, 3);
+        done += rows.length; pct(6 + (total ? done / total : 1) * 80);
+        log('اتنقل ' + done + ' من ' + total);
+      }
+      off += PAGE;
+      if (page.length < PAGE) break;
+    }
+
+    log('٤) نقل الإعدادات...');
+    var sr = await retry(async function () { return (await must(Z.url + '/rest/v1/app_settings?select=*', { headers: { apikey: Z.key, Authorization: 'Bearer ' + tok } }, 'قراءة الإعدادات')).json(); }, 3);
+    if (sr.length) {
+      var srows = sr.map(function (x) { return { key: x.key, value: x.value, version: x.version, updated_at: x.updated_at, updated_by: x.updated_by == null ? null : String(x.updated_by) }; });
+      for (var j = 0; j < srows.length; j += 100) {
+        var part = srows.slice(j, j + 100);
+        await retry(function () { return must(H.url + '/rest/v1/zone_settings?on_conflict=key', { method: 'POST', headers: { apikey: H.key, Authorization: 'Bearer ' + hAnon, 'Content-Type': 'application/json', Prefer: 'resolution=ignore-duplicates,return=minimal' }, body: JSON.stringify(part) }, 'رفع الإعدادات'); }, 3);
+      }
+    }
+    log('اتنقل ' + sr.length + ' إعداد.', 'ok'); pct(92);
+
+    log('٥) مراجعة الأعداد...');
+    var afterS = await count(H.url, H.key, hAnon, 'zone_shipments');
+    var afterC = await count(H.url, H.key, hAnon, 'zone_settings');
+    var okS = afterS >= total, okC = afterC >= sr.length;
+    log('الشحنات: zone ' + total + ' ← HALKK ' + afterS + (okS ? '  ✔' : '  ✘'), okS ? 'ok' : 'bad');
+    log('الإعدادات: zone ' + sr.length + ' ← HALKK ' + afterC + (okC ? '  ✔' : '  ✘'), okC ? 'ok' : 'bad');
+    pct(100);
+    if (okS && okC) log('تم النقل بنجاح. صفحة zone في HALKK بقت شغّالة على القاعدة الجديدة.', 'ok');
+    else throw new Error('الأعداد مش متطابقة. شغّل النقل تاني (آمن) وراجع.');
+  }
+
+  btn.onclick = async function () {
+    btn.disabled = true; logEl.textContent = ''; pct(0);
+    try { await run(); } catch (e) { log('✘ ' + (e && e.message || e), 'bad'); }
+    btn.disabled = false;
+  };
+})();
+</script>
+</body>
+</html>
