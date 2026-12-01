@@ -64,7 +64,7 @@ public class LocationService extends Service implements LocationListener {
     private Notification buildNotification() {
         Notification.Builder b = Notifier.builder(this, Notifier.CH_TRACK);
         b.setContentTitle("الوردية شغالة");
-        b.setContentText("بنسجل موقعك أثناء الوردية");
+        b.setContentText("التطبيق شغال أثناء الوردية");
         b.setOngoing(true);
         return b.build();
     }
